@@ -360,8 +360,7 @@ function syncDriveFolders_(originTag) {
           continue;
         }
 
-        const extractedText = extractTextFromPdfOcr_(pdfFile.getId());
-        const parsedPdf = parsePdfSiniestroText_(extractedText, folderMeta);
+        const parsedPdf = extractSiniestroDataFromPdf_(pdfFile, folderMeta);
 
         const nowIso = formatIsoNow_();
         const uniqueId = generateSiniestroId_(folderMeta.fechaIso);
@@ -419,25 +418,38 @@ function parseFolderName_(folderName) {
     return { valid: false };
   }
 
-  // Separación principal por coma (con tolerancia a ';' si ocurriera un error de tipeo)
+  // Formato 1: "PATENTE, FECHA, APELLIDO" (comas o ';')
+  // Formato 2: "PATENTE FECHA APELLIDO" (espacios, fechas con puntos: AE896BN 19.11.26 Quiroga)
+  let rawPatente = '';
+  let rawFecha = '';
+  let rawConductor = '';
+
   let parts = cleanName.split(',').map(function(p) { return p.trim(); }).filter(Boolean);
   if (parts.length < 3 && cleanName.indexOf(';') !== -1) {
     parts = cleanName.split(';').map(function(p) { return p.trim(); }).filter(Boolean);
   }
 
-  if (parts.length < 3) {
-    return { valid: false };
+  if (parts.length >= 3) {
+    rawPatente = parts[0];
+    rawFecha = parts[1];
+    rawConductor = parts.slice(2).join(' ').trim();
+  } else {
+    const m = cleanName.match(/^([A-Za-z]{2}\s*\d{3}\s*[A-Za-z]{2}|[A-Za-z]{3}\s*\d{3})[\s,;_\-]+(\d{1,2}[\.\-\/]\d{1,2}[\.\-\/]\d{2,4}|\d{4}[\.\-\/]\d{1,2}[\.\-\/]\d{1,2})[\s,;_\-]+(.+)$/);
+    if (!m) {
+      return { valid: false };
+    }
+    rawPatente = m[1];
+    rawFecha = m[2];
+    rawConductor = m[3].trim();
   }
 
-  const rawPatente = parts[0];
-  const rawFecha = parts[1];
-  const rawConductor = parts.slice(2).join(' ').trim();
+  // Quita sufijos de carpeta duplicada como " b", " 2" o "(2)"
+  rawConductor = rawConductor.replace(/\s*\(\d+\)\s*$/, '').replace(/\s+[A-Za-z0-9]$/, '').trim();
 
   const fechaIso = parseFlexibleDateToIso_(rawFecha);
   if (!fechaIso) {
     return { valid: false };
   }
-
   const patenteNormalized = normalizePatente_(rawPatente);
   const conductorNormalized = cleanPersonName_(rawConductor).toUpperCase();
 
@@ -1693,4 +1705,456 @@ function removeAccents_(str) {
 
 function escapeRegExp_(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// ============================================================================
+// 4.B LECTURA DIRECTA DE CAMPOS DEL FORMULARIO PDF (AcroForm)
+// ============================================================================
+// Los informes son un formulario PDF rellenable (Willis Towers Watson). Los datos
+// cargados viven como "campos" (Vehiculo_Aseg_Patente, Gral_DetalledelHecho, etc.)
+// y NO como texto visible, por lo que el OCR los pierde o los desordena.
+// Estas funciones leen esos campos directamente desde los bytes del PDF.
+// (Escrito en JS clásico, sin dependencias de Apps Script, para poder probarse.)
+
+function pdfBytesToBinaryString_(bytes) {
+  var out = [];
+  var CH = 8192;
+  for (var i = 0; i < bytes.length; i += CH) {
+    var slice = bytes.slice(i, Math.min(i + CH, bytes.length));
+    for (var j = 0; j < slice.length; j++) slice[j] = slice[j] & 255;
+    out.push(String.fromCharCode.apply(null, slice));
+  }
+  return out.join('');
+}
+
+// ---- Inflate (RFC 1951) sobre un string binario; start = offset del primer byte deflate
+var PDF_LEN_BASE_ = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+var PDF_LEN_EXTRA_ = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+var PDF_DIST_BASE_ = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+var PDF_DIST_EXTRA_ = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+var PDF_CL_ORDER_ = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+
+function pdfBuildHuffman_(lengths, n) {
+  var count = [];
+  var symbol = [];
+  var i;
+  for (i = 0; i <= 15; i++) count[i] = 0;
+  for (i = 0; i < n; i++) count[lengths[i]]++;
+  var offs = [0, 0];
+  for (i = 1; i < 15; i++) offs[i + 1] = offs[i] + count[i];
+  for (i = 0; i < n; i++) {
+    if (lengths[i] !== 0) symbol[offs[lengths[i]]++] = i;
+  }
+  return { count: count, symbol: symbol };
+}
+
+function pdfInflate_(src, start) {
+  var pos = start;
+  var bitbuf = 0;
+  var bitcnt = 0;
+  var out = [];
+
+  function bits(need) {
+    var val = bitbuf;
+    while (bitcnt < need) {
+      if (pos >= src.length) throw new Error('inflate: fin inesperado');
+      val |= (src.charCodeAt(pos++) & 255) << bitcnt;
+      bitcnt += 8;
+    }
+    bitbuf = val >>> need;
+    bitcnt -= need;
+    return val & ((1 << need) - 1);
+  }
+
+  function decode(h) {
+    var code = 0, first = 0, index = 0;
+    for (var len = 1; len <= 15; len++) {
+      code |= bits(1);
+      var count = h.count[len];
+      if (code - count < first) return h.symbol[index + (code - first)];
+      index += count;
+      first += count;
+      first <<= 1;
+      code <<= 1;
+    }
+    throw new Error('inflate: codigo invalido');
+  }
+
+  function codes(lencode, distcode) {
+    for (;;) {
+      var sym = decode(lencode);
+      if (sym < 256) {
+        out.push(sym);
+      } else if (sym === 256) {
+        return;
+      } else {
+        sym -= 257;
+        if (sym >= 29) throw new Error('inflate: simbolo invalido');
+        var len = PDF_LEN_BASE_[sym] + bits(PDF_LEN_EXTRA_[sym]);
+        var ds = decode(distcode);
+        var dist = PDF_DIST_BASE_[ds] + bits(PDF_DIST_EXTRA_[ds]);
+        if (dist > out.length) throw new Error('inflate: distancia invalida');
+        var from = out.length - dist;
+        for (var k = 0; k < len; k++) out.push(out[from + k]);
+      }
+    }
+  }
+
+  var fixedLen = null, fixedDist = null;
+  var last;
+  do {
+    last = bits(1);
+    var type = bits(2);
+    if (type === 0) {
+      bitbuf = 0; bitcnt = 0;
+      var len0 = (src.charCodeAt(pos) & 255) | ((src.charCodeAt(pos + 1) & 255) << 8);
+      pos += 4;
+      for (var q = 0; q < len0; q++) out.push(src.charCodeAt(pos++) & 255);
+    } else if (type === 1) {
+      if (!fixedLen) {
+        var l = [], x;
+        for (x = 0; x < 144; x++) l[x] = 8;
+        for (; x < 256; x++) l[x] = 9;
+        for (; x < 280; x++) l[x] = 7;
+        for (; x < 288; x++) l[x] = 8;
+        fixedLen = pdfBuildHuffman_(l, 288);
+        var d = [];
+        for (x = 0; x < 30; x++) d[x] = 5;
+        fixedDist = pdfBuildHuffman_(d, 30);
+      }
+      codes(fixedLen, fixedDist);
+    } else if (type === 2) {
+      var nlen = bits(5) + 257;
+      var ndist = bits(5) + 1;
+      var ncode = bits(4) + 4;
+      var lengths = [];
+      var i2;
+      for (i2 = 0; i2 < 19; i2++) lengths[i2] = 0;
+      for (i2 = 0; i2 < ncode; i2++) lengths[PDF_CL_ORDER_[i2]] = bits(3);
+      var clHuff = pdfBuildHuffman_(lengths, 19);
+      var idx = 0;
+      var all = [];
+      while (idx < nlen + ndist) {
+        var sym2 = decode(clHuff);
+        if (sym2 < 16) {
+          all[idx++] = sym2;
+        } else {
+          var prev = 0, rep;
+          if (sym2 === 16) {
+            prev = all[idx - 1];
+            rep = 3 + bits(2);
+          } else if (sym2 === 17) {
+            rep = 3 + bits(3);
+          } else {
+            rep = 11 + bits(7);
+          }
+          while (rep--) all[idx++] = prev;
+        }
+      }
+      var litLens = all.slice(0, nlen);
+      var distLens = all.slice(nlen, nlen + ndist);
+      codes(pdfBuildHuffman_(litLens, nlen), pdfBuildHuffman_(distLens, ndist));
+    } else {
+      throw new Error('inflate: bloque invalido');
+    }
+  } while (!last);
+
+  return out;
+}
+
+function pdfBytesArrayToString_(arr) {
+  var parts = [];
+  var CH = 8192;
+  for (var i = 0; i < arr.length; i += CH) {
+    parts.push(String.fromCharCode.apply(null, arr.slice(i, i + CH)));
+  }
+  return parts.join('');
+}
+
+// ---- Lectura de strings PDF: (literal) o <hex>
+function pdfDecodeStringBytes_(raw) {
+  if (raw.length >= 2 && raw.charCodeAt(0) === 0xFE && raw.charCodeAt(1) === 0xFF) {
+    var s1 = '';
+    for (var i = 2; i + 1 < raw.length; i += 2) {
+      s1 += String.fromCharCode((raw.charCodeAt(i) << 8) | raw.charCodeAt(i + 1));
+    }
+    return s1;
+  }
+  if (raw.length >= 2 && raw.charCodeAt(0) === 0xFF && raw.charCodeAt(1) === 0xFE) {
+    var s2 = '';
+    for (var k = 2; k + 1 < raw.length; k += 2) {
+      s2 += String.fromCharCode((raw.charCodeAt(k + 1) << 8) | raw.charCodeAt(k));
+    }
+    return s2;
+  }
+  if (raw.length >= 3 && raw.charCodeAt(0) === 0xEF && raw.charCodeAt(1) === 0xBB && raw.charCodeAt(2) === 0xBF) {
+    try { return decodeURIComponent(escape(raw.substring(3))); } catch (e0) { return raw.substring(3); }
+  }
+  if (/[\xC2\xC3][\x80-\xBF]/.test(raw)) {
+    try { return decodeURIComponent(escape(raw)); } catch (e1) { /* latin1 */ }
+  }
+  return raw;
+}
+
+// Lee el string que sigue a "/Key" dentro del cuerpo de un objeto. Devuelve null si no hay.
+function pdfReadStringKey_(body, key) {
+  var re = new RegExp('/' + key + '(?![A-Za-z0-9])\\s*(\\(|<(?!<))', 'g');
+  var m = re.exec(body);
+  if (!m) return null;
+  var p = m.index + m[0].length;
+  var raw = '';
+  if (m[1] === '(') {
+    var depth = 1;
+    while (p < body.length && depth > 0) {
+      var c = body.charAt(p);
+      if (c === '\\') {
+        var n = body.charAt(p + 1);
+        p += 2;
+        if (n === 'n') raw += '\n';
+        else if (n === 'r') raw += '\r';
+        else if (n === 't') raw += '\t';
+        else if (n === 'b') raw += '\b';
+        else if (n === 'f') raw += '\f';
+        else if (n === '\r') { if (body.charAt(p) === '\n') p++; }
+        else if (n === '\n') { /* continuacion */ }
+        else if (n >= '0' && n <= '7') {
+          var oct = n;
+          while (oct.length < 3 && body.charAt(p) >= '0' && body.charAt(p) <= '7') { oct += body.charAt(p); p++; }
+          raw += String.fromCharCode(parseInt(oct, 8) & 255);
+        } else raw += n;
+        continue;
+      }
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) { p++; break; } }
+      raw += c;
+      p++;
+    }
+  } else {
+    var end = body.indexOf('>', p);
+    if (end < 0) return null;
+    var hex = body.substring(p, end).replace(/\s+/g, '');
+    if (hex.length % 2 === 1) hex += '0';
+    for (var h = 0; h < hex.length; h += 2) raw += String.fromCharCode(parseInt(hex.substr(h, 2), 16));
+  }
+  return pdfDecodeStringBytes_(raw);
+}
+
+function pdfCollectFieldFromBody_(body, fields) {
+  if (body.indexOf('/T') < 0) return;
+  var name = pdfReadStringKey_(body, 'T');
+  if (!name) return;
+  var value = pdfReadStringKey_(body, 'V');
+  if (value === null) return;
+  fields[name] = value;
+}
+
+/**
+ * Recorre los objetos del PDF (incluyendo "object streams" comprimidos) y devuelve
+ * un mapa { nombreCampo: valorTexto } con los campos de formulario rellenados.
+ * Si el mismo campo aparece varias veces (guardados incrementales) gana el último.
+ */
+function pdfExtractFormFieldsFromString_(s) {
+  var fields = {};
+  var re = /(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g;
+  var m;
+  while ((m = re.exec(s)) !== null) {
+    var body = m[2];
+    if (body.indexOf('/ObjStm') >= 0 && body.indexOf('stream') >= 0) {
+      try {
+        var sIdx = body.indexOf('stream');
+        var dict = body.substring(0, sIdx);
+        var nM = dict.match(/\/N\s+(\d+)/);
+        var fM = dict.match(/\/First\s+(\d+)/);
+        if (!nM || !fM) continue;
+        var dataStart = sIdx + 6;
+        if (body.charAt(dataStart) === '\r') dataStart++;
+        if (body.charAt(dataStart) === '\n') dataStart++;
+        var endS = body.lastIndexOf('endstream');
+        var streamData = body.substring(dataStart, endS < 0 ? body.length : endS);
+        var inflated = pdfBytesArrayToString_(pdfInflate_(streamData, 2));
+        var n = parseInt(nM[1], 10);
+        var first = parseInt(fM[1], 10);
+        var nums = inflated.substring(0, first).replace(/^\s+|\s+$/g, '').split(/\s+/);
+        var offs = [];
+        for (var i = 0; i < n; i++) offs.push(parseInt(nums[i * 2 + 1], 10));
+        for (var j = 0; j < n; j++) {
+          var a = first + offs[j];
+          var b = j + 1 < n ? first + offs[j + 1] : inflated.length;
+          pdfCollectFieldFromBody_(inflated.substring(a, b), fields);
+        }
+      } catch (e) {
+        // objeto comprimido ilegible: se ignora
+      }
+    } else if (body.indexOf('/T') >= 0) {
+      // Solo la parte del diccionario (antes de un eventual stream)
+      var sPos = body.indexOf('stream');
+      pdfCollectFieldFromBody_(sPos >= 0 ? body.substring(0, sPos) : body, fields);
+    }
+  }
+  return fields;
+}
+
+function pdfNormKey_(str) {
+  return String(str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function pdfCleanFieldValue_(v) {
+  return String(v === null || typeof v === 'undefined' ? '' : v).replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').replace(/^\s+|\s+$/g, '');
+}
+
+/**
+ * Convierte los campos del formulario en los datos que guarda la planilla.
+ * Devuelve null si el PDF no contiene los campos esperados.
+ */
+function mapFormFieldsToSiniestro_(rawFields, folderMeta) {
+  var norm = {};
+  var any = false;
+  for (var k in rawFields) {
+    if (Object.prototype.hasOwnProperty.call(rawFields, k)) {
+      norm[pdfNormKey_(k)] = pdfCleanFieldValue_(rawFields[k]);
+      any = true;
+    }
+  }
+  if (!any) return null;
+
+  function pick(names) {
+    for (var i = 0; i < names.length; i++) {
+      var v = norm[pdfNormKey_(names[i])];
+      if (v) return v;
+    }
+    return '';
+  }
+  function pickByPattern(re) {
+    for (var key in norm) {
+      if (re.test(key) && norm[key]) return norm[key];
+    }
+    return '';
+  }
+
+  var meta = folderMeta || { patente: '', conductor: '' };
+  var patenteProp = pick(['Vehiculo_Aseg_Patente']);
+  var patenteTer = pick(['Vehiculo_Tercero_Patente']);
+  var tercero = pick(['Conductor_Tercero_Nombre', 'Vehiculo_Tercero_NombreTitular', 'Asegurados_Tercero_Nombre']);
+  var seguro = pick(['DatosAdic_Tercero_Aseguradoen']) || pickByPattern(/^datosadic.*tercero.*asegurad/);
+  var relato = pick(['Gral_DetalledelHecho']) || pickByPattern(/detalle.*hecho/);
+  var conductorForm = pick(['Conductor_Aseg_Nombre']);
+
+  // Sin ninguno de los campos clave: no es el formulario esperado
+  if (!patenteProp && !patenteTer && !relato && !tercero && !seguro) return null;
+
+  return {
+    patentePropia: patenteProp ? normalizePatente_(patenteProp) : (meta.patente || 'Sin datos'),
+    conductor: meta.conductor || (conductorForm ? conductorForm.split(' ')[0].toUpperCase() : 'Sin datos'),
+    patenteTercero: patenteTer ? normalizePatente_(patenteTer) : 'Sin datos',
+    tercero: tercero || 'Sin datos',
+    seguroTercero: seguro || 'Sin datos',
+    breveRelato: relato || 'Sin relato cargado en el formulario.'
+  };
+}
+
+/** Lee el PDF de Drive y devuelve los datos del formulario, o null si no hay campos. */
+function extractFormDataFromPdfFile_(pdfFile, folderMeta) {
+  var bytes = pdfFile.getBlob().getBytes();
+  var s = pdfBytesToBinaryString_(bytes);
+  var fields = pdfExtractFormFieldsFromString_(s);
+  return mapFormFieldsToSiniestro_(fields, folderMeta);
+}
+
+/**
+ * Plan B si el PDF vino "aplanado" (sin campos): interpreta el texto OCR del
+ * mismo formulario de denuncia.
+ */
+function parseDenunciaFormOcrText_(rawText, folderMeta) {
+  var text = String(rawText || '').replace(/\r/g, '\n').replace(/\u00A0/g, ' ');
+  if (!/FORMULARIO DE DENUNCIA/i.test(text)) return null;
+  var meta = folderMeta || { patente: '', conductor: '' };
+
+  var plates = [];
+  var re = /\b([A-Z]{2})\s?(\d{3})\s?([A-Z]{2})\b|\b([A-Z]{3})\s?(\d{3})\b/g;
+  var m;
+  while ((m = re.exec(text.toUpperCase())) !== null) {
+    var p = normalizePatente_(m[0]);
+    if (plates.indexOf(p) < 0) plates.push(p);
+  }
+  var own = meta.patente || '';
+  var third = '';
+  for (var i = 0; i < plates.length; i++) {
+    if (plates[i].replace(/\s/g, '') !== own.replace(/\s/g, '')) { third = plates[i]; break; }
+  }
+
+  var relato = '';
+  var rm = text.match(/Detalle el Hecho[^\n]*\n([\s\S]*?)(?:En caso de Choque|$)/i);
+  if (rm) relato = rm[1].replace(/^[\s\-]+/gm, '').replace(/\s+/g, ' ').trim();
+
+  var seguro = '';
+  var sm = text.match(/Asegurado en:\s*([^\n]*?)(?:\s+P[oó]liza|\n|$)/i);
+  if (sm) seguro = sm[1].replace(/[\.…]+/g, '').trim();
+
+  return {
+    patentePropia: own || 'Sin datos',
+    conductor: meta.conductor || 'Sin datos',
+    patenteTercero: third || 'Sin datos',
+    tercero: 'Sin datos',
+    seguroTercero: seguro || 'Sin datos',
+    breveRelato: relato || 'Sin datos'
+  };
+}
+
+/**
+ * Obtiene los datos de un siniestro desde su PDF: primero campos del formulario,
+ * luego OCR del formulario, y por último el parser de texto genérico.
+ */
+function extractSiniestroDataFromPdf_(pdfFile, folderMeta) {
+  var viaForm = null;
+  try {
+    viaForm = extractFormDataFromPdfFile_(pdfFile, folderMeta);
+  } catch (e) {
+    writeLog_('WARN', 'PDF_CAMPOS', pdfFile.getName(), 'No se pudieron leer los campos del formulario: ' + (e && e.message ? e.message : e));
+  }
+  if (viaForm) return viaForm;
+
+  var ocrText = extractTextFromPdfOcr_(pdfFile.getId());
+  var viaOcrForm = parseDenunciaFormOcrText_(ocrText, folderMeta);
+  if (viaOcrForm) return viaOcrForm;
+  return parsePdfSiniestroText_(ocrText, folderMeta);
+}
+
+/**
+ * Ejecutar a mano desde el editor: vuelve a leer los PDF de los siniestros ya
+ * registrados y completa Patente tercero, Tercero, Seguro y Relato.
+ * No toca Estado ni N° de denuncia.
+ */
+function reprocesarSiniestros() {
+  var sheet = ensureSheetsStructure_(getSpreadsheet_()).siniestrosSheet;
+  var lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    Logger.log('No hay siniestros registrados.');
+    return;
+  }
+  var start = Date.now();
+  var rows = sheet.getRange(2, 1, lastRow - 1, SINIESTROS_HEADERS.length).getValues();
+  var updated = 0;
+  for (var i = 0; i < rows.length; i++) {
+    if (Date.now() - start > CONFIG.MAX_SYNC_RUNTIME_MS) {
+      writeLog_('WARN', 'REPROCESAR', 'LIMITE_TIEMPO', 'Corte por tiempo. Volvé a ejecutar para continuar.');
+      break;
+    }
+    var folderId = String(rows[i][11] || '').trim();
+    if (!folderId) continue;
+    try {
+      var folder = DriveApp.getFolderById(folderId);
+      var meta = parseFolderName_(folder.getName());
+      if (!meta.valid) continue;
+      var pdf = findMainPdfInFolder_(folder, folder.getName(), meta);
+      if (!pdf) continue;
+      var d = extractSiniestroDataFromPdf_(pdf, meta);
+      sheet.getRange(i + 2, 4, 1, 6).setValues([[
+        d.patentePropia, d.conductor, d.patenteTercero, d.tercero, d.seguroTercero, d.breveRelato
+      ]]);
+      updated++;
+    } catch (err) {
+      writeLog_('ERROR', 'REPROCESAR', folderId, err && err.message ? err.message : String(err));
+    }
+  }
+  writeLog_('INFO', 'REPROCESAR', 'SISTEMA', 'Siniestros reprocesados: ' + updated);
 }

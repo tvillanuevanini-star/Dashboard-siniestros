@@ -117,6 +117,10 @@
             <span id="kpiDesgloseResueltos" class="metric-subtext">Sem: — · Mes: — · Año: —</span>
             <span id="kpiActivosPendientes" class="status-chip status-chip-amber">— pendientes</span>
           </div>
+          <div class="weekly-resolved-wrap">
+            <span class="weekly-title">Resueltos por semana</span>
+            <div id="weeklyResolved" class="weekly-resolved" aria-label="Resueltos por semana, últimas 8 semanas"></div>
+          </div>
         </article>
 
         <!-- Tarjeta 2: Tasa de resolución -->
@@ -148,19 +152,6 @@
           </div>
         </article>
 
-        <!-- Tarjeta 4: Sin número de denuncia -->
-        <article class="metric-card">
-          <div class="metric-card-top">
-            <span class="metric-label">Sin N° de denuncia</span>
-          </div>
-          <div class="metric-value-row">
-            <span id="kpiSinDenuncia" class="metric-value skeleton-text">—</span>
-          </div>
-          <div class="metric-footer">
-            <span class="metric-subtext">Pendientes de asignar N°</span>
-            <button id="btnQuickFilterSinDenuncia" type="button" class="link-action">Ver casos</button>
-          </div>
-        </article>
       </div>
 
       <!-- Rankings Rápidos (Top 5) -->
@@ -225,10 +216,6 @@
             <button type="button" class="seg-btn" data-status="Resuelto">Resueltos <span id="countResueltos" class="seg-count">0</span></button>
           </div>
 
-          <button id="btnToggleSinDenuncia" type="button" class="chip-filter" aria-pressed="false">
-            <span class="chip-dot"></span>
-            <span>Sin N° de denuncia</span>
-          </button>
         </div>
 
         <div class="filters-right">

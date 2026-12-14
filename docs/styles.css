@@ -1689,3 +1689,39 @@ code {
     padding-right: 18px;
   }
 }
+
+/* Botón rápido para marcar resuelto / pendiente */
+.quick-check {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1.5px solid var(--border, #E5E5EA);
+  background: #FFFFFF;
+  color: transparent;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+.quick-check:hover { border-color: #34C759; color: #34C759; }
+.quick-check.is-done { background: #34C759; border-color: #34C759; color: #FFFFFF; }
+
+/* Tarjeta de resueltos ampliada */
+.kpi-grid > .metric-card:first-child { grid-column: span 2; }
+@media (max-width: 680px) { .kpi-grid > .metric-card:first-child { grid-column: auto; } }
+
+.weekly-resolved-wrap { margin-top: 18px; padding-top: 14px; border-top: 1px solid #E5E5EA; }
+.weekly-title { font-size: 12px; color: #86868B; }
+.weekly-resolved { display: flex; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.week-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+.week-bar { width: 100%; max-width: 28px; background: #E5E5EA; border-radius: 6px; transition: height 0.3s ease; }
+.week-col.current .week-bar { background: #0071E3; }
+.week-count { font-size: 12px; font-weight: 500; color: #1D1D1F; }
+.week-label { font-size: 11px; color: #86868B; }
+
+/* Separador mensual de la lista */
+.month-divider { display: flex; align-items: center; gap: 12px; margin: 22px 4px 8px; font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: #86868B; text-transform: capitalize; }
+.month-divider:first-child { margin-top: 4px; }
+.month-divider::after { content: ''; flex: 1; height: 1px; background: #E5E5EA; }

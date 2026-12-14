@@ -31,7 +31,6 @@ const state = {
   resolvedPeriod: 'mes', // 'semana' | 'mes' | 'anio'
   searchQuery: '',
   statusFilter: 'todos', // 'todos' | 'Pendiente' | 'Resuelto'
-  onlyWithoutDenuncia: false,
 
   // Detalle del caso activo
   selectedCaseId: null,
@@ -87,8 +86,6 @@ function cacheDomElements() {
   dom.kpiTasaDetalle = document.getElementById('kpiTasaDetalle');
   dom.kpiTiempoPromedio = document.getElementById('kpiTiempoPromedio');
   dom.kpiTiempoDetalle = document.getElementById('kpiTiempoDetalle');
-  dom.kpiSinDenuncia = document.getElementById('kpiSinDenuncia');
-  dom.btnQuickFilterSinDenuncia = document.getElementById('btnQuickFilterSinDenuncia');
   dom.rankingPatentesList = document.getElementById('rankingPatentesList');
   dom.rankingConductoresList = document.getElementById('rankingConductoresList');
 
@@ -98,7 +95,6 @@ function cacheDomElements() {
   dom.countTodos = document.getElementById('countTodos');
   dom.countPendientes = document.getElementById('countPendientes');
   dom.countResueltos = document.getElementById('countResueltos');
-  dom.btnToggleSinDenuncia = document.getElementById('btnToggleSinDenuncia');
   dom.resultsCounter = document.getElementById('resultsCounter');
   dom.btnResetAllFilters = document.getElementById('btnResetAllFilters');
 
@@ -217,14 +213,6 @@ function bindEvents() {
     });
   });
 
-  // Filtro rápido desde tarjeta "Sin N° de denuncia"
-  dom.btnQuickFilterSinDenuncia.addEventListener('click', () => {
-    state.onlyWithoutDenuncia = true;
-    syncFilterControlsUI();
-    renderClaimsList();
-    dom.searchInput.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  });
-
   // Buscador instantáneo
   dom.searchInput.addEventListener('input', () => {
     state.searchQuery = dom.searchInput.value;
@@ -279,18 +267,10 @@ function bindEvents() {
     });
   });
 
-  // Chip "Sin N° de denuncia"
-  dom.btnToggleSinDenuncia.addEventListener('click', () => {
-    state.onlyWithoutDenuncia = !state.onlyWithoutDenuncia;
-    syncFilterControlsUI();
-    renderClaimsList();
-  });
-
   // Resetear todos los filtros
   dom.btnResetAllFilters.addEventListener('click', () => {
     state.searchQuery = '';
     state.statusFilter = 'todos';
-    state.onlyWithoutDenuncia = false;
     dom.searchInput.value = '';
     dom.btnClearSearch.classList.add('hidden');
     syncFilterControlsUI();
@@ -536,6 +516,7 @@ function renderMetrics() {
   dom.kpiResueltosPeriodoTag.textContent = selected.label;
   dom.kpiDesgloseResueltos.textContent =
     `Sem: ${m.resueltos.semanaActual} · Mes: ${m.resueltos.mesActual} · Año: ${m.resueltos.anioActual}`;
+  renderWeeklyResolved();
   dom.kpiActivosPendientes.textContent =
     m.pendientes === 1 ? '1 pendiente' : `${m.pendientes} pendientes`;
 
@@ -553,10 +534,37 @@ function renderMetrics() {
       `Promedio sobre ${m.casosConTiempoMedido} ${m.casosConTiempoMedido === 1 ? 'caso cerrado' : 'casos cerrados'}`;
   }
 
-  dom.kpiSinDenuncia.textContent = String(m.sinNroDenuncia);
-
   renderRankingList(dom.rankingPatentesList, m.topPatentes, true);
   renderRankingList(dom.rankingConductoresList, m.topConductores, false);
+}
+
+function renderWeeklyResolved() {
+  const box = document.getElementById('weeklyResolved');
+  if (!box) return;
+  const WEEKS = 8;
+  const mondayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
+  const thisMonday = mondayOf(new Date());
+  const buckets = [];
+  for (let i = WEEKS - 1; i >= 0; i--) {
+    const start = new Date(thisMonday.getFullYear(), thisMonday.getMonth(), thisMonday.getDate() - 7 * i);
+    buckets.push({ start, count: 0 });
+  }
+  state.siniestros.forEach((s) => {
+    if (s.estado !== 'Resuelto' || !s.fechaResolucion) return;
+    const d = new Date(s.fechaResolucion);
+    if (isNaN(d.getTime())) return;
+    const diffDays = Math.round((mondayOf(d) - buckets[0].start) / 86400000);
+    const idx = diffDays / 7;
+    if (idx >= 0 && idx < WEEKS) buckets[idx].count++;
+  });
+  const max = Math.max(1, ...buckets.map((b) => b.count));
+  box.innerHTML = buckets
+    .map((b, i) => {
+      const label = i === WEEKS - 1 ? 'Esta' : `${String(b.start.getDate()).padStart(2, '0')}/${String(b.start.getMonth() + 1).padStart(2, '0')}`;
+      const h = Math.max(4, Math.round((b.count / max) * 44));
+      return `<div class="week-col${i === WEEKS - 1 ? ' current' : ''}" title="Semana del ${label}: ${b.count} resueltos"><span class="week-count">${b.count}</span><span class="week-bar" style="height:${h}px"></span><span class="week-label">${label}</span></div>`;
+    })
+    .join('');
 }
 
 function renderRankingList(container, items, isPlate) {
@@ -618,13 +626,10 @@ function syncFilterControlsUI() {
     btn.classList.toggle('active', btn.dataset.status === state.statusFilter);
   });
 
-  dom.btnToggleSinDenuncia.classList.toggle('active', state.onlyWithoutDenuncia);
-  dom.btnToggleSinDenuncia.setAttribute('aria-pressed', String(state.onlyWithoutDenuncia));
 
   const hasAnyFilter =
     Boolean(state.searchQuery.trim()) ||
-    state.statusFilter !== 'todos' ||
-    state.onlyWithoutDenuncia;
+    state.statusFilter !== 'todos';
 
   dom.btnResetAllFilters.classList.toggle('hidden', !hasAnyFilter);
 }
@@ -634,12 +639,15 @@ function getFilteredSiniestros() {
   const normQuery = normalizeSearchText(rawQuery);
   const compactQuery = normQuery.replace(/\s+/g, '');
 
-  return state.siniestros.filter((item) => {
-    if (state.statusFilter !== 'todos' && item.estado !== state.statusFilter) {
-      return false;
-    }
+  const sorted = state.siniestros.slice().sort((x, y) => {
+    const dx = String(x.fechaSiniestro || '').substring(0, 10);
+    const dy = String(y.fechaSiniestro || '').substring(0, 10);
+    if (dx !== dy) return dx < dy ? 1 : -1;
+    return String(y.fechaCarga || '').localeCompare(String(x.fechaCarga || ''));
+  });
 
-    if (state.onlyWithoutDenuncia && Boolean(item.nroDenuncia)) {
+  return sorted.filter((item) => {
+    if (state.statusFilter !== 'todos' && item.estado !== state.statusFilter) {
       return false;
     }
 
@@ -664,7 +672,6 @@ function getFilteredSiniestros() {
       item.fechaCarga,
       fechaCargaDisplay,
       fechaCargaDash,
-      item.nroDenuncia,
       item.seguroTercero
     ];
 
@@ -712,20 +719,27 @@ function renderClaimsList() {
     return;
   }
 
+  let lastMonthKey = '';
   dom.claimsListContainer.innerHTML = filtered
     .map((item) => {
+      const monthKey = String(item.fechaSiniestro || '').substring(0, 7);
+      let monthHeader = '';
+      if (monthKey !== lastMonthKey) {
+        lastMonthKey = monthKey;
+        monthHeader = `<div class="month-divider" role="separator"><span>${escapeHtml(formatMonthLabel(monthKey))}</span></div>`;
+      }
       const isResuelto = item.estado === 'Resuelto';
       const statusClass = isResuelto ? 'status-pill-resuelto' : 'status-pill-pendiente';
       const denunciaHtml = item.nroDenuncia
         ? `<span class="denuncia-tag" title="N° de denuncia asignado">#${escapeHtml(item.nroDenuncia)}</span>`
-        : `<span class="denuncia-empty">Sin N° denuncia</span>`;
+        : '';
 
       const terceroCaption =
         item.tercero && item.tercero !== 'Sin datos'
           ? `3°: ${item.tercero}`
           : (item.patenteTercero && item.patenteTercero !== 'Sin datos' ? `3°: ${item.patenteTercero}` : 'Sin datos de 3°');
 
-      return `
+      return `${monthHeader}
         <article class="claim-card" tabindex="0" role="button" data-case-id="${escapeAttr(item.id)}" aria-label="Abrir siniestro ${escapeAttr(item.patentePropia)} ${escapeAttr(item.conductor)}">
           <div class="claim-main-col">
             <span class="plate-badge">${escapeHtml(item.patentePropia || 'S/D')}</span>
@@ -749,6 +763,9 @@ function renderClaimsList() {
           </div>
 
           <div class="status-col">
+            <button type="button" class="quick-check ${isResuelto ? 'is-done' : ''}" data-quick-toggle="${escapeAttr(item.id)}" title="${isResuelto ? 'Marcar como pendiente' : 'Marcar como resuelto'}" aria-label="${isResuelto ? 'Marcar como pendiente' : 'Marcar como resuelto'}">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+            </button>
             <span class="status-pill ${statusClass}">${escapeHtml(item.estado)}</span>
             <span class="chevron-hint" aria-hidden="true">›</span>
           </div>
@@ -756,6 +773,19 @@ function renderClaimsList() {
       `;
     })
     .join('');
+
+  dom.claimsListContainer.querySelectorAll('[data-quick-toggle]').forEach((btn) => {
+    const stop = (e) => e.stopPropagation();
+    btn.addEventListener('keydown', stop);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute('data-quick-toggle');
+      const item = state.siniestros.find((s) => s.id === id);
+      if (!item) return;
+      state.selectedCaseId = id;
+      handleUpdateCaseEstado(item.estado === 'Resuelto' ? 'Pendiente' : 'Resuelto');
+    });
+  });
 
   dom.claimsListContainer.querySelectorAll('[data-case-id]').forEach((card) => {
     const openHandler = () => openCaseDrawer(card.getAttribute('data-case-id'));
@@ -767,6 +797,13 @@ function renderClaimsList() {
       }
     });
   });
+}
+
+function formatMonthLabel(monthKey) {
+  const names = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+  const m = /^(\d{4})-(\d{2})$/.exec(monthKey || '');
+  if (!m) return 'Sin fecha';
+  return `${names[Number(m[2]) - 1] || ''} ${m[1]}`;
 }
 
 function renderEmptyOrErrorState(errorMessage) {

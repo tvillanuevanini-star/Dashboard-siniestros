@@ -142,3 +142,10 @@ El motor de `Code.gs` convierte temporalmente el PDF a Google Docs con OCR en es
    - **Source:** `Deploy from a branch`
    - **Branch:** `main` y carpeta **`/docs`** → presioná **Save**.
 5. En ~1 minuto tu aplicación estará online en `https://TU_USUARIO.github.io/TU_REPOSITORIO/`.
+
+## Actualización: lectura del formulario de denuncia
+
+- El backend lee directamente los **campos del formulario PDF** (patente del tercero, tercero, seguro en 'Asegurado en', detalle del hecho). Si el PDF no tiene campos, usa OCR como respaldo.
+- Para completar siniestros ya cargados: en Apps Script ejecutar la función **reprocesarSiniestros**.
+- El N° de denuncia es solo informativo: el caso se marca Resuelto/Pendiente sin necesidad de cargarlo.
+
